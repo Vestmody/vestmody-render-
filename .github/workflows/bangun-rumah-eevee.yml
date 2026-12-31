@@ -1,0 +1,142 @@
+name: Bangun Rumah Eevee (proses 7 tahap)
+
+# Manual saja: klik Run workflow di tab Actions.
+# Render Eevee 1080x1920, 480 frame (20 detik, 24 fps), frame 1-based
+# frame_0001.png .. frame_0480.png, dipecah 24 chunk paralel x 20 frame.
+# v2: run #1 chunk 40 frame kena cancel timeout 45 menit (scene ini
+# lebih berat dari pantai: material PBR prosedural + atmosfer +
+# grading compositor di software GL, >67 detik/frame tahap atap).
+# Chunk 20 frame + TAA 8 memberi margin aman di bawah timeout.
+# Script: blender-cloud/bangun-rumah/build_bangun_rumah.py
+# Tahap: lahan, fondasi, lantai bawah, lantai atas, atap, detail, selesai.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bangun-rumah-eevee
+  cancel-in-progress: false
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        chunk: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23]
+    steps:
+      - uses: actions/checkout@v4
+
+      # Blender DIPIN 4.2.9 LTS persis: script ditulis buat 4.2.9.
+      # apt blender di ubuntu-latest memberi Blender 5.x dan script
+      # berisiko crash. download.blender.org menolak bot (403), jadi
+      # tarball resmi yang sama diambil dari mirror; ukuran + versi
+      # diverifikasi sebelum render.
+      - name: Pasang Blender 4.2.9 LTS (pin) + xvfb + font
+        run: |
+          set -e
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq xvfb fonts-dejavu-core \
+            libgl1 libegl1 libx11-6 libxi6 libxxf86vm1 libxfixes3 \
+            libxrender1 libxkbcommon0 libsm6 libice6 libxext6 \
+            > apt.log 2>&1 || { tail -50 apt.log; exit 1; }
+          TARBALL=blender-4.2.9-linux-x64.tar.xz
+          for BASE in \
+            https://mirrors.ocf.berkeley.edu/blender/release/Blender4.2 \
+            https://ftp.nluug.nl/pub/graphics/blender/release/Blender4.2 \
+            https://mirror.clarkson.edu/blender/release/Blender4.2; do
+            echo "coba $BASE/$TARBALL"
+            if curl -fL --retry 2 -o "$TARBALL" "$BASE/$TARBALL"; then break; fi
+          done
+          test "$(stat -c%s "$TARBALL")" = "355259956" || { echo "ukuran tarball tidak cocok, unduhan rusak."; ls -l "$TARBALL"; exit 1; }
+          mkdir -p "$HOME/blender-4.2.9"
+          tar -xJf "$TARBALL" -C "$HOME/blender-4.2.9" --strip-components=1
+          echo "$HOME/blender-4.2.9" >> "$GITHUB_PATH"
+          export PATH="$HOME/blender-4.2.9:$PATH"
+          blender --version | head -1 | tee blender-version.txt
+          grep -q "Blender 4.2.9" blender-version.txt || { echo "Blender bukan 4.2.9, berhenti."; exit 1; }
+
+      - name: Render chunk Eevee (20 frame)
+        env:
+          LIBGL_ALWAYS_SOFTWARE: "1"
+          TAA_SAMPLES: "8"  # v2: 16->8, kartun jenuh tetap bersih, render ~2x ringan
+        run: |
+          set -e
+          START_FRAME=$(( ${{ matrix.chunk }} * 20 + 1 ))
+          END_FRAME=$(( ${{ matrix.chunk }} * 20 + 20 ))
+          echo "chunk ${{ matrix.chunk }} frame $START_FRAME-$END_FRAME"
+          START=$(date +%s)
+          # --python-exit-code 1: tanpa ini Blender keluar 0 walau script
+          # crash, error aslinya ketelan guard di bawah.
+          xvfb-run -a blender -b --python-exit-code 1 \
+            --python blender-cloud/bangun-rumah/build_bangun_rumah.py -- \
+            --frame-start "$START_FRAME" --frame-end "$END_FRAME" \
+            --output "$GITHUB_WORKSPACE/chunk-out" \
+            > render.log 2>&1 || { echo "=== render.log (80 baris terakhir) ==="; tail -80 render.log; exit 1; }
+          echo "render_detik=$(( $(date +%s) - START ))"
+          grep -E "Timeline|CHUNK RANGE|CHUNK DONE" render.log || true
+          grep -q "CHUNK DONE $START_FRAME-$END_FRAME" render.log || { echo "CHUNK DONE $START_FRAME-$END_FRAME tidak ketemu. Isi render.log:"; tail -80 render.log; exit 1; }
+          cp render.log "chunk-out/render-chunk-${{ matrix.chunk }}.log"
+          JUMLAH=$(ls chunk-out/frame_*.png | wc -l)
+          echo "frame chunk ini: $JUMLAH"
+          test "$JUMLAH" -eq 20
+
+      - name: Upload chunk
+        uses: actions/upload-artifact@v4
+        with:
+          name: bangun-rumah-chunk-${{ matrix.chunk }}
+          path: chunk-out/
+          retention-days: 14
+
+  gabung:
+    needs: render
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Pasang ffmpeg
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg > apt.log 2>&1 || { tail -50 apt.log; exit 1; }
+
+      - name: Ambil semua chunk
+        uses: actions/download-artifact@v4
+        with:
+          pattern: bangun-rumah-chunk-*
+          path: chunks
+          merge-multiple: true
+
+      - name: Gabung frame jadi MP4 20 detik
+        run: |
+          set -e
+          mkdir -p hasil
+          JUMLAH=$(ls chunks/frame_*.png | wc -l)
+          echo "total frame: $JUMLAH"
+          test "$JUMLAH" -eq 480
+          test -f chunks/frame_0001.png
+          test -f chunks/frame_0480.png
+          # Audio senyap supaya MP4 ramah pemutar/Instagram; suara menyusul
+          # di tahap audio, bukan di paket visual ini.
+          ffmpeg -y -framerate 24 -start_number 1 -i chunks/frame_%04d.png \
+            -f lavfi -i anullsrc=channel_layout=stereo:sample_rate=48000 \
+            -frames:v 480 -c:v libx264 -crf 19 -pix_fmt yuv420p -r 24 \
+            -c:a aac -b:a 128k -shortest hasil/bangun-rumah-proses-eevee.mp4
+          cp chunks/frame_0048.png hasil/still-lahan.png
+          cp chunks/frame_0186.png hasil/still-transisi-lantai-atas.png
+          cp chunks/frame_0324.png hasil/still-detail.png
+          cp chunks/frame_0480.png hasil/still-selesai.png
+          ffprobe -v error -show_entries format=duration,size \
+            -show_entries stream=width,height,r_frame_rate,codec_name \
+            hasil/bangun-rumah-proses-eevee.mp4 | tee hasil/ffprobe.txt
+          ls -lh hasil
+
+      - name: Upload hasil final
+        uses: actions/upload-artifact@v4
+        with:
+          name: bangun-rumah-eevee-hasil
+          path: hasil/
+          retention-days: 14
